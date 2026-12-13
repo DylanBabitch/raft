@@ -1,3 +1,3 @@
-module https://github.com
+module raft
 
 go 1.21
