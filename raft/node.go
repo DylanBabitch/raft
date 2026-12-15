@@ -129,3 +129,10 @@ func (n *Node[T]) Stop() {
 func (n *Node[T]) stopServer() {
 	n.server.GracefulStop()
 }
+
+func (n *Node[T]) buildIndices() {
+	for peer, _ := range n.connections {
+		n.nextIndex[peer] = uint64(len(n.log) + 1)
+		n.matchIndex[peer] = 0
+	}
+}

@@ -24,8 +24,11 @@ func (n *Node[T]) runTimer() {
 	for {
 		select {
 		case <-n.resetTimerCh:
-			n.mu.Lock()
-			timer.Reset(randomElectionTimeout())
+			delay := heartbeatInterval
+			if n.state != Leader {
+				delay = randomElectionTimeout()
+			}
+			timer.Reset(delay)
 		case <-timer.C:
 			n.mu.Lock()
 			state := n.state
@@ -51,6 +54,7 @@ func (n *Node[T]) startElection() {
 	//perform election logic
 	n.mu.Lock()
 	n.state = Candidate
+	n.leaderId = nil
 	new_term := n.currentTerm + 1
 	n.currentTerm = new_term
 	votes := 1
@@ -58,17 +62,22 @@ func (n *Node[T]) startElection() {
 	n.votedFor = &n.id
 	if votes >= majority {
 		n.state = Leader
-		n.sendHeartbeats()
+		n.leaderId = &n.id
+		n.buildIndices()
 		n.save()
 		n.mu.Unlock()
+		n.sendHeartbeats()
 		return
 	}
 	n.save()
+	//copy peers with lock held
+	peers := make([]pb.RaftServiceClient, 0, len(n.peers))
+	for _, c := range n.peers {
+		peers = append(peers, c)
+	}
 	n.mu.Unlock()
-	for _, client := range n.peers {
+	for _, client := range peers {
 		go func(c pb.RaftServiceClient) {
-			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-			defer cancel()
 			n.mu.Lock()
 			if n.state != Candidate || n.currentTerm != new_term {
 				n.mu.Unlock()
@@ -83,17 +92,21 @@ func (n *Node[T]) startElection() {
 				LastLogTerm:  last_log_term,
 			}
 			n.mu.Unlock()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+			defer cancel()
 			resp, err := c.RequestVote(ctx, req)
 			if err != nil || resp == nil {
 
 				return
 			}
 			n.mu.Lock()
-			if resp.Term > new_term {
+			if resp.Term > n.currentTerm {
 				//ignores stale requests and resets if a newer term is found
-				n.currentTerm = max(new_term, resp.Term, n.currentTerm)
+				n.currentTerm = resp.Term
 				n.state = Follower
 				n.votedFor = nil
+				n.leaderId = nil
 				n.save()
 				n.mu.Unlock()
 				return
@@ -106,8 +119,12 @@ func (n *Node[T]) startElection() {
 				votes += 1
 				if votes >= majority {
 					n.state = Leader
-					n.sendHeartbeats()
+					n.resetTimer()
 					n.leaderId = &n.id
+					n.buildIndices()
+					n.mu.Unlock()
+					n.sendHeartbeats()
+					return
 				}
 			}
 			n.mu.Unlock()
@@ -115,7 +132,7 @@ func (n *Node[T]) startElection() {
 	}
 }
 
-func (n *Node[T]) resetElectionTimer() {
+func (n *Node[T]) resetTimer() {
 	select {
 	case n.resetTimerCh <- struct{}{}:
 	default:

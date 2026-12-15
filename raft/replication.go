@@ -107,7 +107,7 @@ func (n *Node[T]) AppendEntries(ctx context.Context, req *pb.AppendEntriesReques
 	n.state = Follower
 	leader := req.LeaderId
 	n.leaderId = &leader
-	n.resetElectionTimer()
+	n.resetTimer()
 
 	// consistency check
 	prev, ok := get(n.log, int(req.PrevLogIndex))
