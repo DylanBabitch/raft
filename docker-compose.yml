@@ -9,7 +9,7 @@ services:
     volumes:
       - node1-data:/data
     ports:
-      - "5001:5000" # Expose to host if you want to send client requests
+      - "5001:5000"
 
   node2:
     build: .
