@@ -1,0 +1,41 @@
+services:
+  node1:
+    build: .
+    command:
+      - "--id=node1"
+      - "--addr=:5000"
+      - "--data-dir=/data"
+      - "--peers=node1=node1:5000,node2=node2:5000,node3=node3:5000"
+    volumes:
+      - node1-data:/data
+    ports:
+      - "5001:5000" # Expose to host if you want to send client requests
+
+  node2:
+    build: .
+    command:
+      - "--id=node2"
+      - "--addr=:5000"
+      - "--data-dir=/data"
+      - "--peers=node1=node1:5000,node2=node2:5000,node3=node3:5000"
+    volumes:
+      - node2-data:/data
+    ports:
+      - "5002:5000"
+
+  node3:
+    build: .
+    command:
+      - "--id=node3"
+      - "--addr=:5000"
+      - "--data-dir=/data"
+      - "--peers=node1=node1:5000,node2=node2:5000,node3=node3:5000"
+    volumes:
+      - node3-data:/data
+    ports:
+      - "5003:5000"
+
+volumes:
+  node1-data:
+  node2-data:
+  node3-data:

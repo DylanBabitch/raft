@@ -2,7 +2,7 @@ syntax = "proto3";
 
 package raft;
 
-option go_package = "https://github.com";
+option go_package = "github.com/DylanBabitch/raft/proto/gen";
 
 service RaftService {
   rpc AppendEntries(AppendEntriesRequest) returns (AppendEntriesResponse);

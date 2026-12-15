@@ -4,7 +4,7 @@
 // - protoc             v3.21.12
 // source: raft.proto
 
-package github_com
+package gen
 
 import (
 	context "context"

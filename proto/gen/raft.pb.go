@@ -4,7 +4,7 @@
 // 	protoc        v3.21.12
 // source: raft.proto
 
-package github_com
+package gen
 
 import (
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
@@ -514,7 +514,7 @@ const file_raft_proto_rawDesc = "" +
 	"\vRaftService\x12H\n" +
 	"\rAppendEntries\x12\x1a.raft.AppendEntriesRequest\x1a\x1b.raft.AppendEntriesResponse\x12B\n" +
 	"\vRequestVote\x12\x18.raft.RequestVoteRequest\x1a\x19.raft.RequestVoteResponse\x12N\n" +
-	"\x0fInstallSnapshot\x12\x1c.raft.InstallSnapshotRequest\x1a\x1d.raft.InstallSnapshotResponseB\x14Z\x12https://github.comb\x06proto3"
+	"\x0fInstallSnapshot\x12\x1c.raft.InstallSnapshotRequest\x1a\x1d.raft.InstallSnapshotResponseB(Z&github.com/DylanBabitch/raft/proto/genb\x06proto3"
 
 var (
 	file_raft_proto_rawDescOnce sync.Once
