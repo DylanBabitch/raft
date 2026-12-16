@@ -138,10 +138,7 @@ func (n *Node[T]) Start() error {
 		n.closeConnections()
 		return fmt.Errorf("Error during listener creation: %w Shutting down", err)
 	}
-	// Serve blocks until the server stops, so it runs in its own goroutine.
-	// Its error can't be returned from Start (Start has already returned by
-	// then), so it is logged instead. On failure, cancel the context so the
-	// timer and applier exit; the caller still calls Stop to wait for them.
+
 	n.wg.Go(func() {
 		if err := n.server.Serve(listener); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
 			log.Printf("raft: node %d: gRPC server failed: %v", n.id, err)
@@ -165,7 +162,7 @@ func (n *Node[T]) stopServer() {
 }
 
 func (n *Node[T]) buildIndices() {
-	for peer, _ := range n.connections {
+	for peer := range n.connections {
 		n.nextIndex[peer] = uint64(len(n.log))
 		n.matchIndex[peer] = 0
 	}
