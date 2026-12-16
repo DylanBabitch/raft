@@ -2,7 +2,7 @@ services:
   node1:
     build: .
     command:
-      - "--id=node1"
+      - "--id=1"
       - "--addr=:5000"
       - "--data-dir=/data"
       - "--peers=node1=node1:5000,node2=node2:5000,node3=node3:5000"
@@ -14,7 +14,7 @@ services:
   node2:
     build: .
     command:
-      - "--id=node2"
+      - "--id=2"
       - "--addr=:5000"
       - "--data-dir=/data"
       - "--peers=node1=node1:5000,node2=node2:5000,node3=node3:5000"
@@ -26,7 +26,7 @@ services:
   node3:
     build: .
     command:
-      - "--id=node3"
+      - "--id=3"
       - "--addr=:5000"
       - "--data-dir=/data"
       - "--peers=node1=node1:5000,node2=node2:5000,node3=node3:5000"

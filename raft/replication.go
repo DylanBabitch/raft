@@ -1,4 +1,4 @@
-// Heartbeat loop, appende ntries RPC handler, commit logic
+// Heartbeat loop, append entries RPC handler, commit logic
 package raft
 
 import (
@@ -9,11 +9,11 @@ import (
 )
 
 func (n *Node[T]) sendHeartbeats() {
-	for peer, client := range n.peers {
-		go func(id uint64, c pb.RaftServiceClient) {
-			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-			defer cancel()
+	for id, c := range n.peers {
+		n.wg.Go(func() {
 			n.mu.Lock()
+			ctx, cancel := context.WithTimeout(n.ctx, 100*time.Millisecond)
+			defer cancel()
 			if n.state != Leader {
 				n.mu.Unlock()
 				return
@@ -38,7 +38,7 @@ func (n *Node[T]) sendHeartbeats() {
 			prevLogIndex := nextIndex - 1
 			prevLogTerm := uint64(0)
 			if prevLogIndex < uint64(len(n.log)) {
-				prevLogTerm = n.log[prevLogIndex].term
+				prevLogTerm = n.log[prevLogIndex].Term
 			}
 			req := &pb.AppendEntriesRequest{
 				Term:         requestTerm,
@@ -66,6 +66,7 @@ func (n *Node[T]) sendHeartbeats() {
 				n.leaderId = nil
 				n.nextIndex = make(map[uint64]uint64)
 				n.matchIndex = make(map[uint64]uint64)
+				n.mustSave()
 				return
 			}
 			if resp.Term != n.currentTerm {
@@ -82,7 +83,7 @@ func (n *Node[T]) sendHeartbeats() {
 				}
 				n.nextIndex[id] = n.matchIndex[id] + 1
 			}
-		}(peer, client)
+		})
 	}
 }
 
@@ -111,27 +112,25 @@ func (n *Node[T]) AppendEntries(ctx context.Context, req *pb.AppendEntriesReques
 
 	// consistency check
 	prev, ok := get(n.log, int(req.PrevLogIndex))
-	if !ok || prev.term != req.PrevLogTerm {
+	if !ok || prev.Term != req.PrevLogTerm {
 		if dirty {
-			if err := n.save(); err != nil {
-				return nil, err
-			}
+			n.mustSave()
 		}
 		return &pb.AppendEntriesResponse{Term: n.currentTerm, Success: false}, nil
 	}
 
 	//check that all logs match term
 	for i, e := range req.Entries {
-		idx := req.PrevLogIndex + 1 + uint64(i)
-		if existing, ok := get(n.log, int(idx)); ok {
-			if existing.term == e.Term {
-				continue
-			}
-			n.log = n.log[:idx]
-		}
 		newEntries, err := toLogEntries[T](req.Entries[i:])
 		if err != nil {
 			return nil, err
+		}
+		idx := req.PrevLogIndex + 1 + uint64(i)
+		if existing, ok := get(n.log, int(idx)); ok {
+			if existing.Term == e.Term {
+				continue
+			}
+			n.log = n.log[:idx]
 		}
 		n.log = append(n.log, newEntries...)
 		dirty = true
@@ -139,15 +138,14 @@ func (n *Node[T]) AppendEntries(ctx context.Context, req *pb.AppendEntriesReques
 	}
 
 	if dirty {
-		if err := n.save(); err != nil {
-			return nil, err
-		}
+		n.mustSave()
 	}
 
 	// advance commit, bounded by the last entry this RPC verified.
 	lastNew := req.PrevLogIndex + uint64(len(req.Entries))
-	if req.LeaderCommit > n.commitIndex {
-		n.commitIndex = min(req.LeaderCommit, lastNew)
+	newCommit := min(req.LeaderCommit, lastNew)
+	if newCommit > n.commitIndex {
+		n.commitIndex = newCommit
 		//wake the applier; never block under the lock.
 		select {
 		case n.applyNotify <- struct{}{}:
@@ -159,16 +157,25 @@ func (n *Node[T]) AppendEntries(ctx context.Context, req *pb.AppendEntriesReques
 }
 
 func (n *Node[T]) runApplier() {
-	for range n.applyNotify {
-		n.mu.Lock()
-		var msgs []ApplyMsg[T]
-		for n.lastApplied < n.commitIndex {
-			n.lastApplied++
-			msgs = append(msgs, ApplyMsg[T]{Command: n.log[n.lastApplied].Command, Index: n.lastApplied})
-		}
-		n.mu.Unlock()
-		for _, m := range msgs {
-			n.applyCh <- m
+	for {
+		select {
+		case <-n.applyNotify:
+			n.mu.Lock()
+			var msgs []ApplyMsg[T]
+			for n.lastApplied < n.commitIndex {
+				n.lastApplied++
+				msgs = append(msgs, ApplyMsg[T]{Command: n.log[n.lastApplied].Command, Index: n.lastApplied})
+			}
+			n.mu.Unlock()
+			for _, m := range msgs {
+				select {
+				case n.applyCh <- m:
+				case <-n.ctx.Done():
+					return
+				}
+			}
+		case <-n.ctx.Done():
+			return
 		}
 	}
 }
