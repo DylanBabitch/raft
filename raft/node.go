@@ -7,9 +7,11 @@ import (
 	"log"
 	"net"
 	"sync"
+	"time"
 
 	pb "github.com/DylanBabitch/raft/proto/gen"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/backoff"
 	"google.golang.org/grpc/credentials/insecure"
 )
 
@@ -24,11 +26,14 @@ const (
 type LogEntry[T any] struct {
 	Command T
 	Term    uint64
+	NoOp    bool // empty entry a new leader appends
 }
 
 type ApplyMsg[T any] struct {
 	Command T
 	Index   uint64
+	Term    uint64 // compare with the term from Propose
+	NoOp    bool   // don't apply these
 }
 
 type Node[T any] struct {
@@ -52,6 +57,8 @@ type Node[T any] struct {
 	applyCh      chan ApplyMsg[T]
 	applyNotify  chan struct{}
 	resetTimerCh chan struct{}
+	replicateCh  chan struct{}
+	lastHeard    time.Time // last heartbeat or vote granted
 	ctx          context.Context
 	cancel       context.CancelFunc
 	wg           sync.WaitGroup
@@ -65,13 +72,13 @@ func NewNode[T any](
 	applyCh chan ApplyMsg[T],
 ) (*Node[T], error) {
 	if applyCh == nil {
-		return nil, fmt.Errorf("ApplyCh must not be nil")
+		return nil, fmt.Errorf("raft: node %d: applyCh must not be nil", id)
 	} else if storage == nil {
-		return nil, fmt.Errorf("Storage must not be nil")
+		return nil, fmt.Errorf("raft: node %d: storage must not be nil", id)
 	}
 	current_term, voted_for, log, err := restore(storage)
 	if err != nil {
-		return nil, fmt.Errorf("Failed loading state: %w", err)
+		return nil, fmt.Errorf("raft: node %d: load persistent state: %w", id, err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	n := &Node[T]{
@@ -92,6 +99,7 @@ func NewNode[T any](
 		applyCh:      applyCh,
 		applyNotify:  make(chan struct{}, 1),
 		resetTimerCh: make(chan struct{}, 1),
+		replicateCh:  make(chan struct{}, 1),
 		ctx:          ctx,
 		cancel:       cancel,
 	}
@@ -99,7 +107,7 @@ func NewNode[T any](
 	if err := n.initializePeers(peerAddresses); err != nil {
 		n.closeConnections()
 		cancel()
-		return nil, fmt.Errorf("failed to initialize peers: %w", err)
+		return nil, fmt.Errorf("raft: node %d: connect to peers: %w", id, err)
 	}
 	return n, nil
 }
@@ -109,14 +117,28 @@ func (n *Node[T]) initializeServer() {
 	pb.RegisterRaftServiceServer(n.server, n)
 }
 
+// default backoff starts at 1s, longer than an election timeout
+var peerConnectParams = grpc.ConnectParams{
+	Backoff: backoff.Config{
+		BaseDelay:  50 * time.Millisecond,
+		Multiplier: 1.6,
+		Jitter:     0.2,
+		MaxDelay:   time.Second,
+	},
+	MinConnectTimeout: time.Second,
+}
+
 func (n *Node[T]) initializePeers(peerAddresses map[uint64]string) error {
 	for peer, address := range peerAddresses {
 		if peer == n.id {
 			continue
 		}
-		conn, err := grpc.NewClient(address, grpc.WithTransportCredentials(insecure.NewCredentials()))
+		conn, err := grpc.NewClient(address,
+			grpc.WithTransportCredentials(insecure.NewCredentials()),
+			grpc.WithConnectParams(peerConnectParams),
+		)
 		if err != nil {
-			return err
+			return fmt.Errorf("peer %d at %s: %w", peer, address, err)
 		}
 		n.connections[peer] = conn
 		n.peers[peer] = pb.NewRaftServiceClient(conn)
@@ -136,7 +158,7 @@ func (n *Node[T]) Start() error {
 		//listener init failed
 		n.cancel()
 		n.closeConnections()
-		return fmt.Errorf("Error during listener creation: %w Shutting down", err)
+		return fmt.Errorf("raft: node %d: listen on %s: %w", n.id, n.address, err)
 	}
 
 	n.wg.Go(func() {
@@ -159,6 +181,29 @@ func (n *Node[T]) Stop() {
 
 func (n *Node[T]) stopServer() {
 	n.server.GracefulStop()
+}
+
+// Returns current term and whether this node thinks it's leader
+func (n *Node[T]) State() (term uint64, isLeader bool) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.currentTerm, n.state == Leader
+}
+
+// ok is false if no leader is known
+func (n *Node[T]) Leader() (id uint64, ok bool) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.leaderId == nil {
+		return 0, false
+	}
+	return *n.leaderId, true
+}
+
+func (n *Node[T]) CommitIndex() uint64 {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.commitIndex
 }
 
 func (n *Node[T]) buildIndices() {
