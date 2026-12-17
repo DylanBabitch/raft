@@ -3,16 +3,21 @@ package raft
 
 import (
 	"context"
+	"log"
 	"time"
 
 	pb "github.com/DylanBabitch/raft/proto/gen"
 )
 
+// max entries sent in one AppendEntries
+const maxEntriesPerAppend = 100
+
+// Also sends any entries a peer is missing
 func (n *Node[T]) sendHeartbeats() {
 	for id, c := range n.peers {
 		n.wg.Go(func() {
 			n.mu.Lock()
-			ctx, cancel := context.WithTimeout(n.ctx, 100*time.Millisecond)
+			ctx, cancel := context.WithTimeout(n.ctx, rpcTimeout)
 			defer cancel()
 			if n.state != Leader {
 				n.mu.Unlock()
@@ -40,12 +45,28 @@ func (n *Node[T]) sendHeartbeats() {
 			if prevLogIndex < uint64(len(n.log)) {
 				prevLogTerm = n.log[prevLogIndex].Term
 			}
+
+			// empty if the peer is up to date
+			var batch []LogEntry[T]
+			if nextIndex < uint64(len(n.log)) {
+				end := min(nextIndex+maxEntriesPerAppend, uint64(len(n.log)))
+				batch = n.log[nextIndex:end]
+			}
+			entries, err := toProtoEntries(batch)
+			if err != nil {
+				n.mu.Unlock()
+				log.Printf("raft: node %d: encode entries for peer %d: %v", n.id, id, err)
+				return
+			}
+			// log can grow during the RPC
+			sentCount := uint64(len(entries))
+
 			req := &pb.AppendEntriesRequest{
 				Term:         requestTerm,
 				LeaderId:     n.id,
 				PrevLogIndex: prevLogIndex,
 				PrevLogTerm:  prevLogTerm,
-				Entries:      nil,
+				Entries:      entries,
 				LeaderCommit: n.commitIndex,
 			}
 			n.mu.Unlock()
@@ -60,28 +81,28 @@ func (n *Node[T]) sendHeartbeats() {
 				return
 			}
 			if resp.Term > n.currentTerm {
-				n.currentTerm = resp.Term
-				n.votedFor = nil
-				n.state = Follower
-				n.leaderId = nil
-				n.nextIndex = make(map[uint64]uint64)
-				n.matchIndex = make(map[uint64]uint64)
-				n.mustSave()
+				n.stepDownLocked(resp.Term)
 				return
 			}
 			if resp.Term != n.currentTerm {
 				return
 			}
 			if !resp.Success {
+				// back up one and retry now
 				nextIndex, ok := n.nextIndex[id]
 				if ok && nextIndex == sentNextIndex {
 					n.nextIndex[id] = max(uint64(1), sentNextIndex-1)
+					n.triggerReplication()
 				}
 			} else {
-				if n.matchIndex[id] < prevLogIndex {
-					n.matchIndex[id] = prevLogIndex
-				}
+				// max in case responses arrive out of order
+				n.matchIndex[id] = max(n.matchIndex[id], prevLogIndex+sentCount)
 				n.nextIndex[id] = n.matchIndex[id] + 1
+				n.advanceCommit()
+				// still behind, send next batch
+				if n.nextIndex[id] < uint64(len(n.log)) {
+					n.triggerReplication()
+				}
 			}
 		})
 	}
@@ -104,10 +125,11 @@ func (n *Node[T]) AppendEntries(ctx context.Context, req *pb.AppendEntriesReques
 		dirty = true
 	}
 
-	// leader is legitimate: step down, record it, reset timer
+	// leader is legitimate, step down, record it, reset timer
 	n.state = Follower
 	leader := req.LeaderId
 	n.leaderId = &leader
+	n.lastHeard = time.Now()
 	n.resetTimer()
 
 	// consistency check
@@ -121,16 +143,21 @@ func (n *Node[T]) AppendEntries(ctx context.Context, req *pb.AppendEntriesReques
 
 	//check that all logs match term
 	for i, e := range req.Entries {
+		idx := req.PrevLogIndex + 1 + uint64(i)
+		if existing, ok := get(n.log, int(idx)); ok && existing.Term == e.Term {
+			continue // already have it
+		}
+		// decode before changing the log
 		newEntries, err := toLogEntries[T](req.Entries[i:])
 		if err != nil {
+			// new term still has to be saved
+			if dirty {
+				n.mustSave()
+			}
 			return nil, err
 		}
-		idx := req.PrevLogIndex + 1 + uint64(i)
-		if existing, ok := get(n.log, int(idx)); ok {
-			if existing.Term == e.Term {
-				continue
-			}
-			n.log = n.log[:idx]
+		if idx < uint64(len(n.log)) {
+			n.log = n.log[:idx] // drop conflict and everything after
 		}
 		n.log = append(n.log, newEntries...)
 		dirty = true
@@ -141,7 +168,7 @@ func (n *Node[T]) AppendEntries(ctx context.Context, req *pb.AppendEntriesReques
 		n.mustSave()
 	}
 
-	// advance commit, bounded by the last entry this RPC verified.
+	// advance commit, bounded by the last new entry
 	lastNew := req.PrevLogIndex + uint64(len(req.Entries))
 	newCommit := min(req.LeaderCommit, lastNew)
 	if newCommit > n.commitIndex {
@@ -164,7 +191,8 @@ func (n *Node[T]) runApplier() {
 			var msgs []ApplyMsg[T]
 			for n.lastApplied < n.commitIndex {
 				n.lastApplied++
-				msgs = append(msgs, ApplyMsg[T]{Command: n.log[n.lastApplied].Command, Index: n.lastApplied})
+				entry := n.log[n.lastApplied]
+				msgs = append(msgs, ApplyMsg[T]{Command: entry.Command, Index: n.lastApplied, Term: entry.Term, NoOp: entry.NoOp})
 			}
 			n.mu.Unlock()
 			for _, m := range msgs {
@@ -175,6 +203,58 @@ func (n *Node[T]) runApplier() {
 				}
 			}
 		case <-n.ctx.Done():
+			return
+		}
+	}
+}
+
+func (n *Node[T]) Propose(cmd T) (index uint64, term uint64, isLeader bool) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.ctx.Err() != nil || n.state != Leader {
+		return 0, n.currentTerm, false
+	}
+	n.log = append(n.log, LogEntry[T]{Command: cmd, Term: n.currentTerm})
+	n.mustSave()
+	index = uint64(len(n.log) - 1)
+	term = n.currentTerm
+	n.advanceCommit()
+	n.triggerReplication()
+	return index, term, true
+}
+
+func (n *Node[T]) triggerReplication() {
+	select {
+	case n.replicateCh <- struct{}{}:
+	default:
+	}
+}
+
+// Requires: n holds a lock to n.mu
+func (n *Node[T]) advanceCommit() {
+	if n.state != Leader {
+		return
+	}
+	majority := (len(n.peers)+1)/2 + 1
+	lastIndex, _ := n.lastLogIndexAndTerm()
+
+	for N := lastIndex; N > n.commitIndex; N-- {
+		if n.log[N].Term != n.currentTerm {
+			return
+		}
+
+		count := 1
+		for _, match := range n.matchIndex {
+			if match >= N {
+				count++
+			}
+		}
+		if count >= majority {
+			n.commitIndex = N
+			select {
+			case n.applyNotify <- struct{}{}:
+			default:
+			}
 			return
 		}
 	}

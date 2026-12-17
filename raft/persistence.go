@@ -10,6 +10,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 )
 
@@ -20,16 +21,27 @@ type PersistentState[T any] struct {
 	Log         []LogEntry[T]
 }
 
-type MemoryStorage[T any] struct {
-	Mu    sync.Mutex
-	State PersistentState[T]
-}
-
 type Storage[T any] interface {
 	//Returns nil when state would survive crash
 	//Must copy Log from PersistentState[T]
 	Save(PersistentState[T]) error
+	//Returns zero state if nothing saved yet, error if corrupt
 	Load() (PersistentState[T], error)
+}
+
+var (
+	_ Storage[int] = (*MemoryStorage[int])(nil)
+	_ Storage[int] = (*FileStorage[int])(nil)
+)
+
+// For tests, not durable
+type MemoryStorage[T any] struct {
+	mu    sync.Mutex
+	state PersistentState[T]
+}
+
+func NewMemoryStorage[T any]() *MemoryStorage[T] {
+	return &MemoryStorage[T]{}
 }
 
 type FileStorage[T any] struct {
@@ -37,6 +49,7 @@ type FileStorage[T any] struct {
 	mu   sync.Mutex
 }
 
+// path is the state file inside the data dir
 func NewFileStorage[T any](path string) (*FileStorage[T], error) {
 	dir := filepath.Dir(path)
 	info, err := os.Stat(dir)
@@ -45,11 +58,12 @@ func NewFileStorage[T any](path string) (*FileStorage[T], error) {
 	} else if !info.IsDir() {
 		return nil, fmt.Errorf("file storage %s: parent %s is not a directory", path, dir)
 	}
+	if info, err := os.Stat(path); err == nil && info.IsDir() {
+		return nil, fmt.Errorf("file storage %s: is a directory, use a file inside it like %s",
+			path, filepath.Join(path, "state.gob"))
+	}
 
-	return &FileStorage[T]{
-		path: path,
-		mu:   sync.Mutex{},
-	}, nil
+	return &FileStorage[T]{path: path}, nil
 }
 
 func (s *FileStorage[T]) Save(state PersistentState[T]) error {
@@ -115,23 +129,17 @@ func (s *FileStorage[T]) Save(state PersistentState[T]) error {
 func (s *FileStorage[T]) Load() (PersistentState[T], error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_, err := os.Stat(s.path)
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return PersistentState[T]{}, nil
-		} else {
-			return PersistentState[T]{}, fmt.Errorf("fille store %s: error opening file: %w", s.path, err)
-		}
-	}
-
 	data, err := os.ReadFile(s.path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return PersistentState[T]{}, nil // nothing saved yet
+	}
 	if err != nil {
-		return PersistentState[T]{}, fmt.Errorf("file storage %s: read file %w", s.path, err)
+		return PersistentState[T]{}, fmt.Errorf("file storage %s: read state file: %w", s.path, err)
 	}
 	dec := gob.NewDecoder(bytes.NewReader(data))
 	var state PersistentState[T]
 	if err := dec.Decode(&state); err != nil {
-		return PersistentState[T]{}, fmt.Errorf("file storage %s: decoding file: %w", s.path, err)
+		return PersistentState[T]{}, fmt.Errorf("file storage %s: decode state file (%d bytes; the file is corrupt): %w", s.path, len(data), err)
 	}
 	return state, nil
 }
@@ -151,7 +159,7 @@ func (n *Node[T]) mustSave() {
 func restore[T any](storage Storage[T]) (uint64, *uint64, []LogEntry[T], error) {
 	state, err := storage.Load()
 	if err != nil {
-		return 0, nil, nil, fmt.Errorf("Error while loading: %w", err)
+		return 0, nil, nil, err
 	}
 	log := state.Log
 	if len(log) == 0 {
@@ -162,4 +170,22 @@ func restore[T any](storage Storage[T]) (uint64, *uint64, []LogEntry[T], error) 
 		voted_for = &state.VotedFor
 	}
 	return state.CurrentTerm, voted_for, log, nil
+}
+
+func (ms *MemoryStorage[T]) Save(ps PersistentState[T]) error {
+	ms.mu.Lock()
+	defer ms.mu.Unlock()
+
+	ps.Log = slices.Clone(ps.Log)
+	ms.state = ps
+	return nil
+}
+
+func (ms *MemoryStorage[T]) Load() (PersistentState[T], error) {
+	ms.mu.Lock()
+	defer ms.mu.Unlock()
+
+	st := ms.state
+	st.Log = slices.Clone(ms.state.Log)
+	return st, nil
 }
