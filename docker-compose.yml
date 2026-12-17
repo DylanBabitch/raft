@@ -1,39 +1,51 @@
+# curl -L -X PUT -d world localhost:8081/kv/hello
+# curl localhost:8082/kv/hello
+
 services:
   node1:
     build: .
     command:
       - "--id=1"
       - "--addr=:5000"
+      - "--http=:8080"
       - "--data-dir=/data"
-      - "--peers=node1=node1:5000,node2=node2:5000,node3=node3:5000"
+      - "--peers=1=node1:5000,2=node2:5000,3=node3:5000"
+      # for redirects to the leader
+      - "--http-peers=1=localhost:8081,2=localhost:8082,3=localhost:8083"
     volumes:
       - node1-data:/data
     ports:
-      - "5001:5000"
+      - "8081:8080"
 
   node2:
     build: .
     command:
       - "--id=2"
       - "--addr=:5000"
+      - "--http=:8080"
       - "--data-dir=/data"
-      - "--peers=node1=node1:5000,node2=node2:5000,node3=node3:5000"
+      - "--peers=1=node1:5000,2=node2:5000,3=node3:5000"
+      # for redirects to the leader
+      - "--http-peers=1=localhost:8081,2=localhost:8082,3=localhost:8083"
     volumes:
       - node2-data:/data
     ports:
-      - "5002:5000"
+      - "8082:8080"
 
   node3:
     build: .
     command:
       - "--id=3"
       - "--addr=:5000"
+      - "--http=:8080"
       - "--data-dir=/data"
-      - "--peers=node1=node1:5000,node2=node2:5000,node3=node3:5000"
+      - "--peers=1=node1:5000,2=node2:5000,3=node3:5000"
+      # for redirects to the leader
+      - "--http-peers=1=localhost:8081,2=localhost:8082,3=localhost:8083"
     volumes:
       - node3-data:/data
     ports:
-      - "5003:5000"
+      - "8083:8080"
 
 volumes:
   node1-data:

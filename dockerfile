@@ -13,5 +13,6 @@ FROM alpine:latest
 WORKDIR /app
 COPY --from=builder /raftd /usr/local/bin/raftd
 
-EXPOSE 5000
+# 5000 raft, 8080 http
+EXPOSE 5000 8080
 ENTRYPOINT ["raftd"]
